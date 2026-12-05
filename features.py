@@ -208,6 +208,44 @@ async def init_db():
 
 # ==================== HELPER FUNCTIONS ====================
 
+def parse_destination_input(text: str) -> Optional[tuple[str, str]]:
+    """
+    Parses input text to extract (numerical_id, nickname).
+    Supports:
+      - "Channel Name -1001234567890"
+      - "-1001234567890 Channel Name"
+      - "Channel_Name -1001234567890"
+    """
+    parts = text.strip().split()
+    if len(parts) < 2:
+        return None
+
+    # Check if first token is numerical ID
+    clean_first = parts[0].lstrip("-")
+    if clean_first.isdigit() and len(clean_first) >= 5:
+        numerical_id = parts[0]
+        nickname = " ".join(parts[1:]).strip()
+        return numerical_id, nickname
+
+    # Check if last token is numerical ID
+    clean_last = parts[-1].lstrip("-")
+    if clean_last.isdigit() and len(clean_last) >= 5:
+        numerical_id = parts[-1]
+        nickname = " ".join(parts[:-1]).strip()
+        return numerical_id, nickname
+
+    # Check any middle token
+    for i, p in enumerate(parts):
+        clean = p.lstrip("-")
+        if clean.isdigit() and len(clean) >= 5:
+            numerical_id = p
+            other_parts = parts[:i] + parts[i+1:]
+            nickname = " ".join(other_parts).strip()
+            return numerical_id, nickname
+
+    return None
+
+
 def get_message_content_hash(message: Message) -> str:
     if message.photo:
         return f"photo_{message.photo[-1].file_unique_id}"
@@ -265,10 +303,8 @@ def apply_caption_rules(
 
     if replace_link_target and text:
         if replace_link_from:
-            # Case-insensitive replacement of the specific target link or text
             text = re.sub(re.escape(replace_link_from), replace_link_target, text, flags=re.IGNORECASE)
         else:
-            # Universal telegram link pattern (supports https://t.me/+, t.me/joinchat, @usernames, etc.)
             tg_link_pattern = r"(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me)/(?:\+[a-zA-Z0-9_\-]+|[a-zA-Z0-9_\-]+)"
             text = re.sub(tg_link_pattern, replace_link_target, text)
 
@@ -618,6 +654,7 @@ upload_batches: dict[int, UploadBatchSession] = {}
 class AdminStates(StatesGroup):
     waiting_for_queue_name = State()
     waiting_for_master_log_manual = State()
+    waiting_for_destination_manual = State()
     waiting_for_fixed_delay = State()
     waiting_for_random_delay = State()
     waiting_for_join_delay = State()
@@ -647,7 +684,6 @@ async def bot_added_as_admin(event: ChatMemberUpdated, bot: Bot):
     async with pool.acquire() as conn:
         master_dest = await conn.fetchval("SELECT value FROM bot_settings WHERE key = 'master_log_chat_id'")
         
-        # If already the Master Log, do not add to broadcast destinations table
         if master_dest and master_dest == chat_id:
             await dispatch_notification(bot, f"ℹ️ Bot refreshed as Admin in Master Log channel: <b>{chat_title}</b>")
             return
@@ -791,49 +827,47 @@ async def get_admin_main_kb() -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text="✏️ Edit Queue Captions", callback_data="admin_caption_hub")],
             [InlineKeyboardButton(text=f"📡 Available Destinations (🟢{matured_count} | ⚪{unmatured_count})", callback_data="admin_view_destinations")],
             [InlineKeyboardButton(text="📈 Matrix & Performance", callback_data="admin_matrix_hub")],
-            [InlineKeyboardButton(text="👤 Add Flezen Uploader", callback_data="admin_add_uploader")],
+            [InlineKeyboardButton(text="👥 Manage Uploaders (Add/Delete)", callback_data="admin_uploaders_menu")],
             [InlineKeyboardButton(text=master_label, callback_data="admin_set_master_log_screen")],
             [InlineKeyboardButton(text="❌ Close Menu", callback_data="admin_close")]
         ]
     )
 
 
-# ==================== COMMAND: /addest ====================
+# ==================== COMMAND: ADD DESTINATION ====================
 
-@router.message(Command("addest"))
-async def cmd_addest(message: Message, command: CommandObject):
+@router.message(Command("adddestination", "addest", "add_destination", "addchannel"))
+async def cmd_adddestination(message: Message, command: CommandObject):
     if message.from_user.id != get_admin_id():
         return
 
     args = command.args
     if not args:
         await message.answer(
-            "⚠️ <b>Invalid Command Format!</b>\n\n"
+            "⚠️ <b>Add Destination Command Format:</b>\n\n"
             "<b>Usage:</b>\n"
-            "<code>/addest GroupNickName numerical_id</code>\n\n"
-            "<b>Example:</b>\n"
-            "<code>/addest VIP_Channel -1001234567890</code>",
+            "<code>/adddestination [Channel Name] [Numerical ID]</code>\n"
+            "or\n"
+            "<code>/adddestination [Numerical ID] [Channel Name]</code>\n\n"
+            "<b>Examples:</b>\n"
+            "• <code>/adddestination VIP Channel -1001234567890</code>\n"
+            "• <code>/adddestination -1001234567890 VIP Channel</code>\n"
+            "• <code>/addest Marketing_Hub -1009876543210</code>",
             parse_mode="HTML"
         )
         return
 
-    parts = args.strip().split()
-    if len(parts) < 2:
+    parsed = parse_destination_input(args)
+    if not parsed:
         await message.answer(
-            "⚠️ <b>Missing Arguments!</b>\n\n"
-            "Please provide both a channel name and its numerical ID.\n"
-            "<b>Example:</b> <code>/addest VIP_Channel -1001234567890</code>",
+            "⚠️ <b>Missing or Invalid Arguments!</b>\n\n"
+            "Please provide both a channel name and its numerical ID (minimum 5 digits).\n"
+            "<b>Example:</b> <code>/adddestination VIP Channel -1001234567890</code>",
             parse_mode="HTML"
         )
         return
 
-    nickname = parts[0].strip()
-    numerical_id = parts[1].strip()
-
-    clean_id = numerical_id.lstrip("-")
-    if not clean_id.isdigit():
-        await message.answer("⚠️ <b>Invalid Chat ID!</b> Numerical ID must be numbers only (e.g., <code>-1001234567890</code>).", parse_mode="HTML")
-        return
+    numerical_id, nickname = parsed
 
     pool = await get_pool()
     async with pool.acquire() as conn:
@@ -857,7 +891,7 @@ async def cmd_addest(message: Message, command: CommandObject):
 
     await message.answer(
         f"✅ <b>Destination Registered Successfully!</b>\n\n"
-        f"• <b>Name:</b> {nickname}\n"
+        f"• <b>Name:</b> [{nickname}]\n"
         f"• <b>ID:</b> <code>{numerical_id}</code>\n"
         f"• <b>Category:</b> 🟢 <b>Matured Channel</b> (Default)\n\n"
         "Configure category or designate as Master Log below:",
@@ -889,7 +923,7 @@ async def admin_matrix_hub(callback: CallbackQuery):
         return
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📊 Global Process Stats", callback_data="admin_global_process_stats")],
-        [InlineKeyboardButton(text="👤 Uploader Stats", callback_data="admin_view_uploaders")],
+        [InlineKeyboardButton(text="👥 Manage Uploaders", callback_data="admin_uploaders_menu")],
         [InlineKeyboardButton(text="📡 Destination Broadcast Permission Check", callback_data="admin_matrix_dest_perm")],
         [InlineKeyboardButton(text="🤝 Destination Joining Stats", callback_data="admin_matrix_joining")],
         [InlineKeyboardButton(text="🔙 Back to Admin Menu", callback_data="admin_back")]
@@ -906,7 +940,7 @@ async def admin_matrix_dest_perm(callback: CallbackQuery, bot: Bot):
     async with pool.acquire() as conn:
         master_dest = await conn.fetchval("SELECT value FROM bot_settings WHERE key = 'master_log_chat_id'")
         dests = await conn.fetch(
-            "SELECT chat_id, title, is_unmatured FROM destinations WHERE (chat_id != $1 OR $1 IS NULL) ORDER BY is_unmatured ASC, title ASC",
+            "SELECT chat_id, title, is_unmatured, posts_delivered FROM destinations WHERE (chat_id != $1 OR $1 IS NULL) ORDER BY is_unmatured ASC, title ASC",
             master_dest
         )
 
@@ -919,7 +953,8 @@ async def admin_matrix_dest_perm(callback: CallbackQuery, bot: Bot):
     for d in dests:
         cat_badge = "⚪ Unmatured" if d["is_unmatured"] else "🟢 Matured"
         status_str = await check_bot_broadcast_permission(bot, d["chat_id"])
-        report.append(f"• <b>{d['title'] or d['chat_id']}</b> [{cat_badge}]: {status_str}")
+        delivered = d["posts_delivered"] or 0
+        report.append(f"• <b>[{d['title'] or d['chat_id']}] {{{delivered}}}</b> [{cat_badge}]: {status_str}")
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🔄 Re-check Permissions", callback_data="admin_matrix_dest_perm")],
@@ -954,6 +989,7 @@ async def admin_matrix_joining(callback: CallbackQuery):
         is_unm = d["is_unmatured"]
         accepting = d["accept_requests"]
         pending = pending_map.get(cid, 0)
+        posts_sent = d["posts_delivered"] or 0
         
         cat_tag = "⚪ Unmatured" if is_unm else "🟢 Matured"
         if is_unm:
@@ -966,7 +1002,8 @@ async def admin_matrix_joining(callback: CallbackQuery):
         m_app = await pool.fetchval("SELECT COUNT(*) FROM join_requests WHERE chat_id=$1 AND status='accepted' AND approved_at >= $2", cid, month_ago)
 
         report.append(
-            f"• <b>{title}</b> [{cat_tag}] (ID: <code>{cid}</code>)\n"
+            f"• <b>[{title}] {{{posts_sent}}}</b> [{cat_tag}] (ID: <code>{cid}</code>)\n"
+            f"  ├ Posts Delivered: <code>{posts_sent}</code>\n"
             f"  ├ Status: {status_tag}\n"
             f"  ├ Pending Requests: <code>{pending}</code>\n"
             f"  └ Approved | Day: <code>{d_app}</code> | Week: <code>{w_app}</code> | Month: <code>{m_app}</code>\n"
@@ -987,6 +1024,7 @@ async def broadcast_worker(bot: Bot, queue_id: int, target_scope: str = "both"):
     master_msg_id: Optional[int] = None
     master_dest: Optional[str] = None
     qname = f"Queue_{queue_id}"
+    scope_label = target_scope.upper()
 
     try:
         pool = await get_pool()
@@ -998,7 +1036,6 @@ async def broadcast_worker(bot: Bot, queue_id: int, target_scope: str = "both"):
             )
             master_dest = await conn.fetchval("SELECT value FROM bot_settings WHERE key = 'master_log_chat_id'")
 
-            # Strictly exclude Master Log Destination from all broadcasts
             if target_scope == "matured":
                 target_dests = await conn.fetch(
                     "SELECT chat_id, title FROM destinations WHERE is_unmatured = FALSE AND (chat_id != $1 OR $1 IS NULL)",
@@ -1009,7 +1046,16 @@ async def broadcast_worker(bot: Bot, queue_id: int, target_scope: str = "both"):
                     "SELECT chat_id, title FROM destinations WHERE is_unmatured = TRUE AND (chat_id != $1 OR $1 IS NULL)",
                     master_dest
                 )
-            else:  # both
+            elif target_scope.startswith("dest:"):
+                # Individual run: deliver this queue to ONE specific destination only
+                single_chat_id = target_scope.split(":", 1)[1]
+                target_dests = await conn.fetch(
+                    "SELECT chat_id, title FROM destinations WHERE chat_id = $1 AND (chat_id != $2 OR $2 IS NULL)",
+                    single_chat_id, master_dest
+                )
+                single_title = target_dests[0]["title"] if target_dests else single_chat_id
+                scope_label = f"SINGLE CHANNEL: {single_title or single_chat_id}"
+            else:  
                 target_dests = await conn.fetch(
                     "SELECT chat_id, title, is_unmatured FROM destinations WHERE (chat_id != $1 OR $1 IS NULL)",
                     master_dest
@@ -1024,7 +1070,7 @@ async def broadcast_worker(bot: Bot, queue_id: int, target_scope: str = "both"):
             return
 
         if not target_dests:
-            no_dest_text = f"⚠️ <b>Broadcast Halted:</b> No broadcast channels found under category <b>{target_scope.upper()}</b>."
+            no_dest_text = f"⚠️ <b>Broadcast Halted:</b> No broadcast channels found under scope <b>{scope_label}</b>."
             if admin_chat_id:
                 await safe_send_message(bot, admin_chat_id, no_dest_text)
             return
@@ -1056,13 +1102,13 @@ async def broadcast_worker(bot: Bot, queue_id: int, target_scope: str = "both"):
             "destination": dest_display,
             "mode": mode,
             "delay_type": delay_type,
-            "scope": target_scope.upper()
+            "scope": scope_label
         }
 
         init_text = (
             f"🚀 <b>Broadcast Started</b>\n\n"
             f"• <b>Queue:</b> <code>{qname}</code>\n"
-            f"• <b>Category Scope:</b> <code>{target_scope.upper()}</code>\n"
+            f"• <b>Category Scope:</b> <code>{scope_label}</code>\n"
             f"• <b>Total Targets:</b> <b>{len(target_chat_ids)} channels</b>\n"
             f"• <b>Total Posts:</b> <code>{total_posts}</code>\n"
             f"• <b>Order:</b> <code>{mode.upper()}</code>\n"
@@ -1121,7 +1167,7 @@ async def broadcast_worker(bot: Bot, queue_id: int, target_scope: str = "both"):
 
             if remaining_posts > 0:
                 progress_text = (
-                    f"🚀 <b>Running Queue: {qname}</b> [{target_scope.upper()}]\n\n"
+                    f"🚀 <b>Running Queue: {qname}</b> [{scope_label}]\n\n"
                     f"• <b>Delivering to:</b> <b>{len(target_chat_ids)} channels</b>\n"
                     f"• <b>Progress:</b> Completed <code>{sent_count}</code> out of <code>{total_posts}</code>\n"
                     f"• <b>ETA Remaining:</b> <code>{eta_str}</code>\n"
@@ -1138,7 +1184,7 @@ async def broadcast_worker(bot: Bot, queue_id: int, target_scope: str = "both"):
         final_text = (
             f"🏁 <b>Broadcast Completed Successfully!</b>\n\n"
             f"• <b>Queue:</b> <code>{qname}</code>\n"
-            f"• <b>Category Delivered:</b> <code>{target_scope.upper()}</code>\n"
+            f"• <b>Category Delivered:</b> <code>{scope_label}</code>\n"
             f"• <b>Channels Reached:</b> <b>{len(target_chat_ids)}</b>\n"
             f"• <b>Total Posts Sent:</b> <code>{sent_count} / {total_posts}</code>\n"
             f"• <b>Status:</b> Completed & Idle"
@@ -1179,7 +1225,6 @@ async def ad_broadcast_worker(bot: Bot, target_scope: str = "both"):
             min_d = int(min_d_val) if min_d_val and min_d_val.isdigit() else 5
             max_d = int(max_d_val) if max_d_val and max_d_val.isdigit() else 15
 
-            # Strictly exclude Master Log Destination
             if target_scope == "matured":
                 target_dests = await conn.fetch(
                     "SELECT chat_id, title FROM destinations WHERE is_unmatured = FALSE AND (chat_id != $1 OR $1 IS NULL)",
@@ -1223,6 +1268,8 @@ async def ad_broadcast_worker(bot: Bot, target_scope: str = "both"):
             for cid in target_chat_ids:
                 try:
                     await bot.copy_message(chat_id=cid, from_chat_id=ad["from_chat_id"], message_id=ad["message_id"])
+                    async with pool.acquire() as conn:
+                        await conn.execute("UPDATE destinations SET posts_delivered = posts_delivered + 1 WHERE chat_id = $1", cid)
                 except Exception:
                     pass
 
@@ -1825,7 +1872,7 @@ async def admin_global_process_stats(callback: CallbackQuery):
             accepted = d["total_accepted"] or 0
             delivered = d["posts_delivered"] or 0
             report.append(
-                f"• <b>{title}</b> (<code>{cid}</code>)\n"
+                f"• <b>[{title}] {{{delivered}}}</b> (<code>{cid}</code>)\n"
                 f"  ├ Posts Delivered: <code>{delivered}</code> | Approved Joins: <code>{accepted}</code>\n"
                 f"  └ Pending Joins: <code>{pending}</code> ({d['join_delay_min']}s-{d['join_delay_max']}s delay)\n"
             )
@@ -1841,9 +1888,11 @@ async def admin_global_process_stats(callback: CallbackQuery):
             accepting = d["accept_requests"]
             pending = join_pending_map.get(cid, 0)
             accepted = d["total_accepted"] or 0
+            delivered = d["posts_delivered"] or 0
             status_badge = "🟢 Accepting Joins" if accepting else "⚪ Paused"
             report.append(
-                f"• <b>{title}</b> — {status_badge}\n"
+                f"• <b>[{title}] {{{delivered}}}</b> — {status_badge}\n"
+                f"  ├ Posts Delivered: <code>{delivered}</code>\n"
                 f"  ├ Requests: <code>{accepted}</code> approved, <code>{pending}</code> pending\n"
                 f"  └ Random Interval: <code>{d['join_delay_min']}s - {d['join_delay_max']}s</code>\n"
             )
@@ -2004,7 +2053,7 @@ async def admin_prompt_run_scope(callback: CallbackQuery):
         await callback.answer("⚠️ Queue is empty! No posts to broadcast.", show_alert=True)
         return
     if (m_count + u_count) == 0:
-        await callback.answer("⚠️ No broadcast destinations registered! Add one with /addest.", show_alert=True)
+        await callback.answer("⚠️ No broadcast destinations registered! Add one with /adddestination.", show_alert=True)
         return
 
     buttons = [
@@ -2156,8 +2205,12 @@ async def admin_view_destinations(callback: CallbackQuery):
     pool = await get_pool()
     async with pool.acquire() as conn:
         master_dest = await conn.fetchval("SELECT value FROM bot_settings WHERE key = 'master_log_chat_id'")
-        matured_count = await conn.fetchval("SELECT COUNT(*) FROM destinations WHERE is_unmatured = FALSE AND (chat_id != $1 OR $1 IS NULL)", master_dest) or 0
-        unmatured_count = await conn.fetchval("SELECT COUNT(*) FROM destinations WHERE is_unmatured = TRUE AND (chat_id != $1 OR $1 IS NULL)", master_dest) or 0
+        matured_count = await conn.fetchval(
+            "SELECT COUNT(*) FROM destinations WHERE is_unmatured = FALSE AND (chat_id != $1 OR $1 IS NULL)", master_dest
+        ) or 0
+        unmatured_count = await conn.fetchval(
+            "SELECT COUNT(*) FROM destinations WHERE is_unmatured = TRUE AND (chat_id != $1 OR $1 IS NULL)", master_dest
+        ) or 0
 
     text = (
         "📡 <b>Available Destinations Hub</b>\n\n"
@@ -2170,11 +2223,88 @@ async def admin_view_destinations(callback: CallbackQuery):
     )
 
     buttons = [
+        [InlineKeyboardButton(text="➕ Add Destination (Command / Manual)", callback_data="admin_add_dest_prompt")],
         [InlineKeyboardButton(text=f"🟢 Matured Channels ({matured_count})", callback_data="admin_dest_list:matured")],
         [InlineKeyboardButton(text=f"⚪ Unmatured Channels ({unmatured_count})", callback_data="admin_dest_list:unmatured")],
         [InlineKeyboardButton(text="🔙 Back to Admin Menu", callback_data="admin_back")]
     ]
     await safe_edit_message(callback.message.bot, callback.message.chat.id, callback.message.message_id, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+
+
+@router.callback_query(F.data == "admin_add_dest_prompt")
+async def admin_add_dest_prompt(callback: CallbackQuery, state: FSMContext):
+    await callback.answer()
+    if callback.from_user.id != get_admin_id():
+        return
+
+    await state.set_state(AdminStates.waiting_for_destination_manual)
+    text = (
+        "➕ <b>Add Destination Channel:</b>\n\n"
+        "You can register a channel in two ways:\n\n"
+        "<b>1. Use Command directly:</b>\n"
+        "<code>/adddestination [Channel Name] [Numerical ID]</code>\n"
+        "<i>Example:</i> <code>/adddestination VIP Channel -1001234567890</code>\n\n"
+        "<b>2. Or reply here now:</b>\n"
+        "Send the <b>Channel Name</b> and <b>Numerical ID</b> in a single message.\n\n"
+        "<i>Send /cancel to discard.</i>"
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Back to Destinations", callback_data="admin_view_destinations")]])
+    await safe_edit_message(callback.message.bot, callback.message.chat.id, callback.message.message_id, text, reply_markup=kb)
+
+
+@router.message(AdminStates.waiting_for_destination_manual, F.text)
+async def admin_add_dest_manual_save(message: Message, state: FSMContext):
+    if message.from_user.id != get_admin_id():
+        return
+
+    if message.text.strip() == "/cancel":
+        await state.clear()
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Back to Destinations", callback_data="admin_view_destinations")]])
+        await message.answer("❌ Cancelled.", reply_markup=kb)
+        return
+
+    parsed = parse_destination_input(message.text.strip())
+    if not parsed:
+        await message.answer(
+            "⚠️ <b>Invalid Format!</b>\n\n"
+            "Please provide both channel name and numerical ID.\n"
+            "<b>Example:</b> <code>VIP Channel -1001234567890</code>\n\n"
+            "<i>Send /cancel to discard.</i>",
+            parse_mode="HTML"
+        )
+        return
+
+    numerical_id, nickname = parsed
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO destinations (chat_id, title, chat_type, is_unmatured, accept_requests)
+            VALUES ($1, $2, 'channel', FALSE, TRUE)
+            ON CONFLICT (chat_id) DO UPDATE SET title = EXCLUDED.title
+            """,
+            numerical_id, nickname
+        )
+
+    await state.clear()
+    buttons = [
+        [
+            InlineKeyboardButton(text="🟢 Set Matured", callback_data=f"dest_convert_matured:{numerical_id}"),
+            InlineKeyboardButton(text="⚪ Set Unmatured", callback_data=f"dest_convert_unmatured:{numerical_id}")
+        ],
+        [InlineKeyboardButton(text="📋 Set as Master Log (Process Only)", callback_data=f"dest_set_master:{numerical_id}")],
+        [InlineKeyboardButton(text="⚙️ Open Channel Actions", callback_data=f"dest_actions:{numerical_id}")]
+    ]
+
+    await message.answer(
+        f"✅ <b>Destination Registered Successfully!</b>\n\n"
+        f"• <b>Name:</b> [{nickname}]\n"
+        f"• <b>ID:</b> <code>{numerical_id}</code>\n"
+        f"• <b>Category:</b> 🟢 <b>Matured Channel</b> (Default)\n\n"
+        "Configure category or designate as Master Log below:",
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
+    )
 
 
 @router.callback_query(F.data.startswith("admin_dest_list:"))
@@ -2197,8 +2327,11 @@ async def admin_dest_list_category(callback: CallbackQuery):
     text = f"📡 <b>{cat_label} ({len(destinations)} Total):</b>\n\n"
 
     if not destinations:
-        text += f"<i>No {category} broadcast destinations found. Register using /addest.</i>"
-        buttons = [[InlineKeyboardButton(text="🔙 Back to Available Destinations", callback_data="admin_view_destinations")]]
+        text += f"<i>No {category} broadcast destinations found. Register using /adddestination or menu.</i>"
+        buttons = [
+            [InlineKeyboardButton(text="➕ Add Destination", callback_data="admin_add_dest_prompt")],
+            [InlineKeyboardButton(text="🔙 Back to Available Destinations", callback_data="admin_view_destinations")]
+        ]
         await safe_edit_message(callback.message.bot, callback.message.chat.id, callback.message.message_id, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
         return
 
@@ -2206,6 +2339,7 @@ async def admin_dest_list_category(callback: CallbackQuery):
     for d in destinations:
         cid = d["chat_id"]
         title = d["title"] or cid
+        posts_count = d["posts_delivered"] or 0
         
         status_info = []
         if is_unm:
@@ -2214,9 +2348,11 @@ async def admin_dest_list_category(callback: CallbackQuery):
             status_info.append("Auto-Accept 🟢")
 
         meta_str = f" [{', '.join(status_info)}]" if status_info else ""
-        text += f"• <b>{title}</b> (<code>{cid}</code>){meta_str}\n"
-        buttons.append([InlineKeyboardButton(text=f"⚙️ Manage: {title}", callback_data=f"dest_actions:{cid}")])
+        text += f"• <b>[{title}] {{{posts_count}}}</b> (<code>{cid}</code>){meta_str}\n"
+        # MENTION MESSAGE SENT COUNT BESIDE CHANNELS IN MANAGE: [CHANNEL NAME] {POST SEND COUNT}
+        buttons.append([InlineKeyboardButton(text=f"⚙️ Manage: [{title}] {{{posts_count}}}", callback_data=f"dest_actions:{cid}")])
 
+    buttons.append([InlineKeyboardButton(text="➕ Add Destination", callback_data="admin_add_dest_prompt")])
     buttons.append([InlineKeyboardButton(text="🔙 Back to Available Destinations", callback_data="admin_view_destinations")])
     await safe_edit_message(callback.message.bot, callback.message.chat.id, callback.message.message_id, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
 
@@ -2247,7 +2383,6 @@ async def render_dest_actions(callback: CallbackQuery, chat_id: str):
 
     buttons = []
 
-    # Category conversion
     if is_unmatured:
         buttons.append([InlineKeyboardButton(text="🟢 Convert to Matured Channel", callback_data=f"dest_convert_matured:{chat_id}")])
         join_btn_text = "⏹ Pause Accepting Requests" if accept_requests else "▶️ Start Accepting Join Requests"
@@ -2255,6 +2390,7 @@ async def render_dest_actions(callback: CallbackQuery, chat_id: str):
     else:
         buttons.append([InlineKeyboardButton(text="⚪ Convert to Unmatured Channel", callback_data=f"dest_convert_unmatured:{chat_id}")])
 
+    buttons.append([InlineKeyboardButton(text="🚀 Run a Queue Here (Individual)", callback_data=f"dest_run_menu:{chat_id}")])
     buttons.append([InlineKeyboardButton(text=f"⏱ Join Delay: {join_min}s - {join_max}s", callback_data=f"dest_prompt_join_delay:{chat_id}")])
     buttons.append([InlineKeyboardButton(text="📋 Move to Master Log (Exclude Broadcasts)", callback_data=f"dest_set_master:{chat_id}")])
     buttons.append([InlineKeyboardButton(text="🗑 Remove Channel", callback_data=f"dest_delete:{chat_id}")])
@@ -2266,9 +2402,9 @@ async def render_dest_actions(callback: CallbackQuery, chat_id: str):
     join_flow_status = "🟢 Auto-Accepted (Running)" if not is_unmatured else ("🟢 Accepting Requests" if accept_requests else "⚪ Paused")
 
     card = (
-        f"⚙️ <b>Broadcast Channel:</b> <b>{title}</b> (<code>{chat_id}</code>)\n\n"
+        f"⚙️ <b>Broadcast Channel:</b> <b>[{title}] {{{delivered}}}</b> (<code>{chat_id}</code>)\n\n"
         f"• <b>Category:</b> <code>{cat_label}</code>\n"
-        f"• <b>Posts Delivered:</b> <code>{delivered}</code>\n"
+        f"• <b>Total Messages/Posts Sent:</b> <code>{delivered}</code>\n"
         f"• <b>Join Requests Mode:</b> <code>{join_flow_status}</code>\n"
         f"• <b>Approved Joins:</b> <code>{total_joins - pending_joins} / {total_joins}</code> (<b>{pending_joins} pending</b>)\n"
         f"• <b>Random Join Delay:</b> <code>{join_min}s - {join_max}s</code>"
@@ -2282,6 +2418,105 @@ async def admin_dest_actions(callback: CallbackQuery):
     if callback.from_user.id != get_admin_id():
         return
     chat_id = callback.data.split(":")[1]
+    await render_dest_actions(callback, chat_id)
+
+
+# ==================== RUN A QUEUE INDIVIDUALLY ON ONE DESTINATION ====================
+
+@router.callback_query(F.data.startswith("dest_run_menu:"))
+async def admin_dest_run_menu(callback: CallbackQuery):
+    await callback.answer()
+    if callback.from_user.id != get_admin_id():
+        return
+    chat_id = callback.data.split(":", 1)[1]
+
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        dest = await conn.fetchrow("SELECT title, is_unmatured FROM destinations WHERE chat_id = $1", chat_id)
+        queues = await conn.fetch(
+            """
+            SELECT q.id, q.name, COUNT(p.id) AS post_count
+            FROM queues q
+            LEFT JOIN posts p ON p.queue_id = q.id
+            GROUP BY q.id, q.name
+            ORDER BY q.id ASC
+            """
+        )
+
+    if not dest:
+        await callback.answer("Destination not found.", show_alert=True)
+        return
+
+    title = dest["title"] or chat_id
+    back_kb_row = [InlineKeyboardButton(text="🔙 Back to Channel", callback_data=f"dest_actions:{chat_id}")]
+
+    if not queues:
+        await safe_edit_message(
+            callback.message.bot, callback.message.chat.id, callback.message.message_id,
+            f"🚀 <b>Run a Queue on [{title}]</b>\n\nNo queues created yet. Create one from the Manage Queues hub first.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[back_kb_row])
+        )
+        return
+
+    buttons = []
+    lines = []
+    for q in queues:
+        qid = q["id"]
+        is_running = qid in active_tasks and not active_tasks[qid].done()
+        status = "🟢 Running" if is_running else "⚪ Idle"
+        lines.append(f"• <b>{q['name']}</b> — {q['post_count']} post(s) — {status}")
+        buttons.append([InlineKeyboardButton(
+            text=f"▶️ {q['name']} ({q['post_count']} posts) {status}",
+            callback_data=f"dest_run_pick:{chat_id}:{qid}"
+        )])
+    buttons.append(back_kb_row)
+
+    text = (
+        f"🚀 <b>Run a Queue on [{title}]</b> (<code>{chat_id}</code>)\n\n"
+        "Select a queue. Its posts will be delivered <b>only to this channel</b>, "
+        "using the queue's own order, delay and caption rules.\n\n"
+        + "\n".join(lines)
+    )
+    await safe_edit_message(
+        callback.message.bot, callback.message.chat.id, callback.message.message_id,
+        text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
+    )
+
+
+@router.callback_query(F.data.startswith("dest_run_pick:"))
+async def admin_dest_run_pick(callback: CallbackQuery, bot: Bot):
+    if callback.from_user.id != get_admin_id():
+        await callback.answer()
+        return
+    _, chat_id, qid_str = callback.data.split(":", 2)
+    queue_id = int(qid_str)
+
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        q = await conn.fetchrow("SELECT name FROM queues WHERE id = $1", queue_id)
+        post_count = await conn.fetchval("SELECT COUNT(*) FROM posts WHERE queue_id = $1", queue_id) or 0
+        dest = await conn.fetchrow("SELECT title FROM destinations WHERE chat_id = $1", chat_id)
+        master_dest = await conn.fetchval("SELECT value FROM bot_settings WHERE key = 'master_log_chat_id'")
+
+    if not q or not dest:
+        await callback.answer("Queue or destination not found.", show_alert=True)
+        return
+    if master_dest and str(master_dest) == chat_id:
+        await callback.answer("Master Log channel never receives broadcasts.", show_alert=True)
+        return
+    if post_count == 0:
+        await callback.answer("⚠️ Queue is empty! No posts to broadcast.", show_alert=True)
+        return
+    if queue_id in active_tasks and not active_tasks[queue_id].done():
+        await callback.answer(
+            f"⚠️ Queue '{q['name']}' is already running. Halt it from the Running Queues Hub first.",
+            show_alert=True
+        )
+        return
+
+    task = asyncio.create_task(broadcast_worker(bot, queue_id, target_scope=f"dest:{chat_id}"))
+    active_tasks[queue_id] = task
+    await callback.answer(f"🚀 Queue '{q['name']}' started on {dest['title'] or chat_id}!", show_alert=True)
     await render_dest_actions(callback, chat_id)
 
 
@@ -2442,16 +2677,13 @@ async def admin_dest_set_master(callback: CallbackQuery, bot: Bot):
         return
     chat_id = callback.data.split(":")[1]
 
-    # Terminate any running join tasks for this destination
     if chat_id in active_join_tasks:
         active_join_tasks[chat_id].cancel()
         del active_join_tasks[chat_id]
 
     pool = await get_pool()
     async with pool.acquire() as conn:
-        # Remove completely from broadcast destinations
         await conn.execute("DELETE FROM destinations WHERE chat_id = $1", chat_id)
-        # Store as Master Log in bot_settings
         await conn.execute(
             """
             INSERT INTO bot_settings (key, value)
@@ -2484,8 +2716,7 @@ async def admin_set_master_log_screen(callback: CallbackQuery):
     if current_master:
         buttons.append([InlineKeyboardButton(text="🗑 Disconnect Master Log", callback_data="admin_clear_master_log")])
 
-    buttons.append([InlineKeyboardButton(text="🔙 Back to Admin Menu", callback_data="admin_back")]
-    )
+    buttons.append([InlineKeyboardButton(text="🔙 Back to Admin Menu", callback_data="admin_back")])
 
     text = (
         "📋 <b>Master Log Channel Configuration</b>\n\n"
@@ -3141,6 +3372,25 @@ async def admin_delete_queue(callback: CallbackQuery):
 
 # ==================== UPLOADER CONFIGURATION ====================
 
+@router.callback_query(F.data == "admin_uploaders_menu")
+async def admin_uploaders_menu(callback: CallbackQuery):
+    await callback.answer()
+    if callback.from_user.id != get_admin_id():
+        return
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="➕ Add Flezen Uploader", callback_data="admin_add_uploader")],
+        [InlineKeyboardButton(text="📊 View & Delete Uploaders", callback_data="admin_view_uploaders")],
+        [InlineKeyboardButton(text="🔙 Back to Admin Menu", callback_data="admin_back")]
+    ])
+    await safe_edit_message(
+        callback.message.bot,
+        callback.message.chat.id,
+        callback.message.message_id,
+        "👥 <b>Manage Flezen Uploaders</b>\n\nChoose an action below to add or remove uploaders:",
+        reply_markup=kb
+    )
+
+
 @router.callback_query(F.data == "admin_add_uploader")
 async def admin_add_uploader_start(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
@@ -3195,11 +3445,12 @@ async def admin_view_uploaders(callback: CallbackQuery):
         """)
 
         if not uploaders:
-            kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Back", callback_data="admin_matrix_hub")]])
+            kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Back", callback_data="admin_uploaders_menu")]])
             await safe_edit_message(callback.message.bot, callback.message.chat.id, callback.message.message_id, "👥 No Flezen uploaders configured.", reply_markup=kb)
             return
 
         report = ["📊 <b>Flezen Uploaders & Performance:</b>\n"]
+        buttons = []
         for row in uploaders:
             uid = row["user_id"]
             uname = row["name"]
@@ -3228,7 +3479,25 @@ async def admin_view_uploaders(callback: CallbackQuery):
                 f"• Queue: <code>{qname or 'None'}</code>\n"
                 f"• Day: <code>{d_c}</code>{dup_info} | Week: <code>{w_c}</code> | Month: <code>{m_c}</code>\n"
             )
+            buttons.append([InlineKeyboardButton(text=f"🗑 Delete {uname}", callback_data=f"admin_del_uploader:{uid}")])
 
     text = "\n".join(report)
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Back to Matrix Hub", callback_data="admin_matrix_hub")]])
+    buttons.append([InlineKeyboardButton(text="🔙 Back", callback_data="admin_uploaders_menu")])
+    kb = InlineKeyboardMarkup(inline_keyboard=buttons)
     await safe_edit_message(callback.message.bot, callback.message.chat.id, callback.message.message_id, text, reply_markup=kb)
+
+
+@router.callback_query(F.data.startswith("admin_del_uploader:"))
+async def admin_del_uploader(callback: CallbackQuery, bot: Bot):
+    await callback.answer("Deleting uploader...")
+    if callback.from_user.id != get_admin_id():
+        return
+    
+    uid = int(callback.data.split(":")[1])
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        await conn.execute("DELETE FROM uploaders WHERE user_id = $1", uid)
+    
+    await dispatch_notification(bot, f"🗑 <b>Uploader Removed:</b> User ID <code>{uid}</code> has been deleted by admin.")
+    await callback.answer("Uploader deleted successfully!", show_alert=True)
+    await admin_view_uploaders(callback)
